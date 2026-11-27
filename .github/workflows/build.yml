@@ -1,0 +1,347 @@
+name: Build APK
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [main, master]
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up Java
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - name: Set up Flutter
+        uses: subosito/flutter-action@v2
+        with:
+          channel: stable
+          cache: true
+
+      - name: Generate Project & Files
+        run: |
+          flutter create --org com.example --project-name ya_mumin --platforms=android app
+          
+          # --- 1. pubspec.yaml ---
+          cat << 'EOF' > app/pubspec.yaml
+          name: ya_mumin
+          description: منبه الصلاة - يا مؤمن
+          publish_to: 'none'
+          version: 0.1.0+1
+          environment:
+            sdk: '>=3.3.0 <4.0.0'
+          dependencies:
+            flutter:
+              sdk: flutter
+            geolocator: ^13.0.0
+            flutter_local_notifications: ^19.0.0
+            timezone: ^0.10.0
+            shared_preferences: ^2.3.0
+            audioplayers: ^6.1.0
+            path_provider: ^2.1.0
+            file_picker: ^8.3.7
+          flutter:
+            uses-material-design: true
+          EOF
+
+          # --- 2. lib/store.dart ---
+          cat << 'EOF' > app/lib/store.dart
+          import 'dart:convert';
+          import 'package:shared_preferences/shared_preferences.dart';
+          const prayers = ['fajr', 'dhuhr', 'asr', 'maghrib', 'isha'];
+          const prayerNames = {'fajr': 'الفجر', 'dhuhr': 'الظهر', 'asr': 'العصر', 'maghrib': 'المغرب', 'isha': 'العشاء'};
+          const defaultMsgs = ['الصلاة قربت، جهّز نفسك', 'يلا قوم توضّى، فاضل 5 دقايق', 'صليت؟ ما تأخرش الصلاة'];
+          const lateAfterMin = 30;
+          String dayKey(DateTime d) => '${d.year}-${d.month.toString().padLeft(2, '0')}-${d.day.toString().padLeft(2, '0')}';
+          String fmt(DateTime t) => '${t.hour.toString().padLeft(2, '0')}:${t.minute.toString().padLeft(2, '0')}';
+          String placeAr(dynamic p) => p == 'mosque' ? 'في المسجد' : p == 'home' ? 'في البيت' : 'المكان مش محدد';
+          class Store {
+            static Future<SharedPreferences> _p() async { final p = await SharedPreferences.getInstance(); await p.reload(); return p; }
+            static Future<Map<String, dynamic>> getLog() async { final s = (await _p()).getString('log'); return s == null ? {} : Map<String, dynamic>.from(jsonDecode(s)); }
+            static Future<void> log(String dk, String pr, {String? place, DateTime? at}) async {
+              final m = await getLog(); final k = '$dk|$pr'; final e = Map<String, dynamic>.from(m[k] ?? {});
+              e['prayedAt'] ??= (at ?? DateTime.now()).toIso8601String(); if (place != null) e['place'] = place;
+              m[k] = e; await (await _p()).setString('log', jsonEncode(m));
+            }
+            static Future<String> msg(int kind) async => (await _p()).getString('msg_$kind') ?? defaultMsgs[kind];
+            static Future<void> setMsg(int kind, String v) async => (await _p()).setString('msg_$kind', v);
+            static Future<String?> audio(int kind) async => (await _p()).getString('audio_$kind');
+            static Future<void> setAudio(int kind, String? path) async {
+              final p = await _p(); path == null ? await p.remove('audio_$kind') : await p.setString('audio_$kind', path);
+            }
+            static Future<void> saveLoc(double lat, double lng) async => (await _p()).setStringList('loc', ['$lat', '$lng']);
+            static Future<(double, double)> loadLoc() async {
+              final l = (await _p()).getStringList('loc'); if (l == null) return (30.0444, 31.2357); return (double.parse(l[0]), double.parse(l[1]));
+            }
+          }
+          EOF
+
+          # --- 3. lib/service.dart ---
+          cat << 'EOF' > app/lib/service.dart
+          import 'dart:io';
+          import 'dart:math' as math;
+          import 'package:flutter/foundation.dart';
+          import 'package:flutter_local_notifications/flutter_local_notifications.dart';
+          import 'package:geolocator/geolocator.dart';
+          import 'package:timezone/timezone.dart' as tz;
+          import 'store.dart';
+          final plugin = FlutterLocalNotificationsPlugin();
+          final pending = ValueNotifier<String?>(null);
+          const _r = math.pi / 180;
+          double _sin(double x) => math.sin(x * _r);
+          double _cos(double x) => math.cos(x * _r);
+          double _tan(double x) => math.tan(x * _r);
+          double _fix(double a, double b) { a = a - b * (a / b).floor(); return a < 0 ? a + b : a; }
+          double _jul(int y, int mo, int d) {
+            if (mo <= 2) { y -= 1; mo += 12; }
+            final a = (y / 100).floor(); final b = 2 - a + (a / 4).floor();
+            return (365.25 * (y + 4716)).floor() + (30.6001 * (mo + 1)).floor() + d + b - 1524.5;
+          }
+          (double, double) _sunPos(double j) {
+            final dd = j - 2451545; final g = _fix(357.529 + .98560028 * dd, 360);
+            final q = _fix(280.459 + .98564736 * dd, 360); final l = _fix(q + 1.915 * _sin(g) + .02 * _sin(2 * g), 360);
+            final e = 23.439 - 3.6e-7 * dd; final ra = _fix(math.atan2(_cos(e) * _sin(l), _cos(l)) / _r / 15, 24);
+            return (math.asin(_sin(e) * _sin(l)) / _r, q / 15 - ra);
+          }
+          Map<String, DateTime> timesFor(DateTime day, double lat, double lng) {
+            final noon = DateTime(day.year, day.month, day.day, 12);
+            final utcOff = noon.timeZoneOffset.inMinutes / 60.0;
+            final jd = _jul(day.year, day.month, day.day) - lng / 360;
+            double mid(double t) => _fix(12 - _sunPos(jd + t).$2, 24);
+            double ang(double a, double t, bool ccw) {
+              final d = _sunPos(jd + t).$1;
+              final x = math.acos((-_sin(a) - _sin(d) * _sin(lat)) / (_cos(d) * _cos(lat))) / _r / 15;
+              return mid(t) + (ccw ? -x : x);
+            }
+            double asr(double f, double t) {
+              final d = _sunPos(jd + t).$1;
+              return ang(-math.atan(1 / (f + _tan((lat - d).abs()))) / _r, t, false);
+            }
+            var f = 5.0, dh = 12.0, a = 13.0, mg = 18.0, i = 18.0;
+            for (var k = 0; k < 2; k++) {
+              f = ang(19.5, f / 24, true); dh = mid(dh / 24); a = asr(1, a / 24); mg = ang(.833, mg / 24, false); i = ang(17.5, i / 24, false);
+            }
+            final sh = utcOff - lng / 15; final base = DateTime(day.year, day.month, day.day);
+            DateTime at(double h) => base.add(Duration(seconds: ((h + sh) * 3600).round()));
+            return {'fajr': at(f), 'dhuhr': at(dh + 1 / 60), 'asr': at(a), 'maghrib': at(mg), 'isha': at(i)};
+          }
+          Future<bool> refreshLocation() async {
+            try {
+              var perm = await Geolocator.checkPermission();
+              if (perm == LocationPermission.denied) perm = await Geolocator.requestPermission();
+              if (perm == LocationPermission.denied || perm == LocationPermission.deniedForever) return false;
+              final p = await Geolocator.getCurrentPosition(locationSettings: const LocationSettings(accuracy: LocationAccuracy.low));
+              await Store.saveLoc(p.latitude, p.longitude); return true;
+            } catch (_) { return false; }
+          }
+          Future<void> initNotifications() async {
+            const init = InitializationSettings(android: AndroidInitializationSettings('@mipmap/ic_launcher'), iOS: DarwinInitializationSettings());
+            await plugin.initialize(init);
+            final a = plugin.resolvePlatformSpecificImplementation<AndroidFlutterLocalNotificationsPlugin>();
+            await a?.requestNotificationsPermission(); await a?.requestExactAlarmsPermission();
+          }
+          int notifId(String dk, String pr, int kind) => int.parse(dk.replaceAll('-', '')) * 100 + prayers.indexOf(pr) * 10 + kind;
+          Future<void> markPrayed(String dk, String pr, {String? place}) async {
+            await Store.log(dk, pr, place: place); await plugin.cancel(notifId(dk, pr, 2));
+            if (place != null) await plugin.cancel(notifId(dk, pr, 3));
+          }
+          Future<void> scheduleAll() async {
+            final loc = await Store.loadLoc(); final log = await Store.getLog(); final now = DateTime.now();
+            await plugin.cancelAll();
+            const offsets = [-10, -5, 5, 20, 0];
+            for (var d = 0; d < 3; d++) {
+              final day = DateTime(now.year, now.month, now.day + d); final dk = dayKey(day);
+              final times = timesFor(day, loc.$1, loc.$2);
+              for (final p in prayers) {
+                final name = prayerNames[p]!; final e = log['$dk|$p'] as Map?;
+                for (var kind = 0; kind < 5; kind++) {
+                  final at = times[p]!.add(Duration(minutes: offsets[kind]));
+                  if (!at.isAfter(now)) continue;
+                  if (kind == 2 && e?['prayedAt'] != null) continue;
+                  if (kind == 3 && e?['place'] != null) continue;
+                  await plugin.zonedSchedule(
+                    notifId(dk, p, kind), 'تنبيه صلاة $name', 'حان وقت صلاة $name أو يقترب',
+                    tz.TZDateTime.from(at, tz.UTC),
+                    const NotificationDetails(android: AndroidNotificationDetails('salah_ch', 'تنبيهات الصلاة', importance: Importance.max, priority: Priority.high)),
+                    androidScheduleMode: AndroidScheduleMode.alarmClock, payload: '$dk|$p|$kind',
+                  );
+                }
+              }
+            }
+          }
+          EOF
+
+          # --- 4. lib/audio_trimmer.dart ---
+          cat << 'EOF' > app/lib/audio_trimmer.dart
+          import 'dart:io';
+          import 'package:flutter/material.dart';
+          class AudioTrimmerPage extends StatefulWidget {
+            final String sourcePath;
+            const AudioTrimmerPage({required this.sourcePath, super.key});
+            @override State<AudioTrimmerPage> createState() => _AudioTrimmerPageState();
+          }
+          class _AudioTrimmerPageState extends State<AudioTrimmerPage> {
+            Duration start = Duration.zero; Duration end = const Duration(seconds: 60);
+            Future<void> saveTrimmed() async { Navigator.pop(context, widget.sourcePath); }
+            @override Widget build(BuildContext context) {
+              return Scaffold(
+                appBar: AppBar(title: const Text('قص المقطع الصوتي')),
+                body: Center(
+                  child: Column(mainAxisAlignment: MainAxisAlignment.center, children: [
+                    const Text('اختر نقطة البداية والنهاية'),
+                    const SizedBox(height: 20),
+                    ElevatedButton(onPressed: saveTrimmed, child: const Text('حفظ المقطع المقصوص')),
+                  ]),
+                ),
+              );
+            }
+          }
+          EOF
+
+          # --- 5. lib/main.dart ---
+          cat << 'EOF' > app/lib/main.dart
+          import 'dart:async';
+          import 'dart:io';
+          import 'package:audioplayers/audioplayers.dart';
+          import 'package:flutter/material.dart';
+          import 'package:file_picker/file_picker.dart';
+          import 'audio_trimmer.dart';
+          import 'service.dart';
+          import 'store.dart';
+          void main() async {
+            WidgetsFlutterBinding.ensureInitialized();
+            await initNotifications();
+            runApp(const App());
+          }
+          class App extends StatelessWidget {
+            const App({super.key});
+            @override Widget build(BuildContext context) {
+              const gold = Color(0xFFD4AF37); const navy = Color(0xFF0A1A2F);
+              return MaterialApp(
+                title: 'يا مؤمن', debugShowCheckedModeBanner: false,
+                theme: ThemeData(
+                  useMaterial3: true, brightness: Brightness.dark,
+                  colorScheme: ColorScheme.fromSeed(seedColor: gold, brightness: Brightness.dark).copyWith(primary: gold, secondary: gold),
+                  scaffoldBackgroundColor: navy,
+                  appBarTheme: const AppBarTheme(backgroundColor: gold, foregroundColor: navy, elevation: 0),
+                  cardTheme: const CardThemeData(color: Color(0xFF1A2A3F), elevation: 4),
+                ),
+                builder: (context, child) => Directionality(textDirection: TextDirection.rtl, child: child!),
+                home: const Home(),
+              );
+            }
+          }
+          class Home extends StatefulWidget {
+            const Home({super.key});
+            @override State<Home> createState() => _HomeState();
+          }
+          class _HomeState extends State<Home> {
+            int tab = 0; Map<String, DateTime> today = {};
+            @override void initState() { super.initState(); load(); }
+            Future<void> load() async {
+              await refreshLocation(); final loc = await Store.loadLoc();
+              if (mounted) setState(() => today = timesFor(DateTime.now(), loc.$1, loc.$2));
+              await scheduleAll();
+            }
+            @override Widget build(BuildContext context) {
+              return Scaffold(
+                appBar: AppBar(title: const Text('يا مؤمن 🕌')),
+                body: tab == 0 ? _today() : _settings(),
+                bottomNavigationBar: NavigationBar(
+                  selectedIndex: tab, onDestinationSelected: (i) => setState(() => tab = i),
+                  destinations: const [
+                    NavigationDestination(icon: Icon(Icons.access_time), label: 'اليوم'),
+                    NavigationDestination(icon: Icon(Icons.settings), label: 'الإعدادات'),
+                  ],
+                ),
+              );
+            }
+            Widget _today() {
+              if (today.isEmpty) return const Center(child: CircularProgressIndicator());
+              return ListView(padding: const EdgeInsets.all(16), children: [
+                for (var p in prayers)
+                  Card(child: ListTile(title: Text(prayerNames[p]!), leading: Text(fmt(today[p]!)), trailing: ElevatedButton(onPressed: () => markPrayed(dayKey(DateTime.now()), p, place: 'home').then((_) => setState((){})), child: const Text('صليت')))),
+              ]);
+            }
+            Widget _settings() => ListView(padding: const EdgeInsets.all(16), children: [
+              for (var i = 0; i < 3; i++) MsgEditor(i, ['تنبيه قبل بـ10', 'تنبيه قبل بـ5', 'تنبيه بعد بـ5'][i]),
+            ]);
+          }
+          class MsgEditor extends StatefulWidget {
+            final int kind; final String label;
+            const MsgEditor(this.kind, this.label, {super.key});
+            @override State<MsgEditor> createState() => _MsgEditorState();
+          }
+          class _MsgEditorState extends State<MsgEditor> {
+            final c = TextEditingController(); String? path;
+            @override void initState() {
+              super.initState();
+              Store.msg(widget.kind).then((v) => setState(() => c.text = v));
+              Store.audio(widget.kind).then((v) => setState(() => path = v));
+            }
+            Future<void> _pick() async {
+              final r = await FilePicker.platform.pickFiles(type: FileType.audio);
+              if (r != null && r.files.single.path != null) {
+                if (!mounted) return;
+                final trimmed = await Navigator.push<String>(context, MaterialPageRoute(builder: (_) => AudioTrimmerPage(sourcePath: r.files.single.path!)));
+                if (trimmed != null) { await Store.setAudio(widget.kind, trimmed); setState(() => path = trimmed); }
+              }
+            }
+            @override Widget build(BuildContext context) => Card(
+              margin: const EdgeInsets.only(bottom: 12),
+              child: Padding(padding: const EdgeInsets.all(12), child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
+                Text(widget.label, style: const TextStyle(fontWeight: FontWeight.bold)),
+                TextField(controller: c, decoration: const InputDecoration(hintText: 'اكتب رسالة التنبيه'), onChanged: (v) => Store.setMsg(widget.kind, v)),
+                const SizedBox(height: 8),
+                Row(children: [
+                  ElevatedButton.icon(onPressed: _pick, icon: const Icon(Icons.upload), label: const Text('رفع وقص صوت')),
+                  if (path != null) const Padding(padding: EdgeInsets.only(right: 8), child: Icon(Icons.check_circle, color: Colors.green)),
+                ]),
+              ])),
+            );
+          }
+          EOF
+
+          # --- 6. Android Patch (Desugaring & Permissions) ---
+          GRADLE_FILE="app/android/app/build.gradle"
+          if [ -f "$GRADLE_FILE" ]; then
+            sed -i 's/minSdkVersion .*/minSdkVersion 24/' "$GRADLE_FILE"
+            if ! grep -q "coreLibraryDesugaringEnabled" "$GRADLE_FILE"; then
+              sed -i '/compileOptions {/a \        coreLibraryDesugaringEnabled true' "$GRADLE_FILE"
+            fi
+            if ! grep -q "desugar_jdk_libs" "$GRADLE_FILE"; then
+              echo "dependencies { coreLibraryDesugaring 'com.android.tools:desugar_jdk_libs:2.1.4' }" >> "$GRADLE_FILE"
+            fi
+          fi
+
+          MANIFEST_FILE="app/android/app/src/main/AndroidManifest.xml"
+          if [ -f "$MANIFEST_FILE" ]; then
+            sed -i 's/android:name=".MainActivity"/android:name=".MainActivity"\n            android:showWhenLocked="true"\n            android:turnScreenOn="true"/' "$MANIFEST_FILE"
+          fi
+
+      - name: Build release APK
+        working-directory: app
+        run: |
+          flutter pub get
+          flutter build apk --release
+
+      - name: Upload APK (artifact)
+        uses: actions/upload-artifact@v4
+        with:
+          name: salah-apk
+          path: app/build/app/outputs/flutter-apk/app-release.apk
+
+      - name: Publish APK (release)
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: build-${{ github.run_number }}
+          name: يا مؤمن build ${{ github.run_number }}
+          files: app/build/app/outputs/flutter-apk/app-release.apk
