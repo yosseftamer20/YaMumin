@@ -310,22 +310,25 @@ jobs:
           }
           EOF
 
-          # --- 6. Android Patch (Desugaring & Permissions) ---
-          GRADLE_FILE="app/android/app/build.gradle"
-          if [ -f "$GRADLE_FILE" ]; then
-            sed -i 's/minSdkVersion .*/minSdkVersion 24/' "$GRADLE_FILE"
-            if ! grep -q "coreLibraryDesugaringEnabled" "$GRADLE_FILE"; then
-              sed -i '/compileOptions {/a \        coreLibraryDesugaringEnabled true' "$GRADLE_FILE"
-            fi
-            if ! grep -q "desugar_jdk_libs" "$GRADLE_FILE"; then
-              echo "dependencies { coreLibraryDesugaring 'com.android.tools:desugar_jdk_libs:2.1.4' }" >> "$GRADLE_FILE"
-            fi
-          fi
+          # --- 6. Android Patch with Python (Robust Desugaring) ---
+          python3 -c "
+          import re
+          gradle_path = 'app/android/app/build.gradle'
+          with open(gradle_path, 'r') as f:
+              content = f.read()
 
-          MANIFEST_FILE="app/android/app/src/main/AndroidManifest.xml"
-          if [ -f "$MANIFEST_FILE" ]; then
-            sed -i 's/android:name=".MainActivity"/android:name=".MainActivity"\n            android:showWhenLocked="true"\n            android:turnScreenOn="true"/' "$MANIFEST_FILE"
-          fi
+          content = re.sub(r'minSdkVersion\s+.*', 'minSdkVersion 24', content)
+
+          if 'coreLibraryDesugaringEnabled' not in content:
+              content = content.replace('compileOptions {', 'compileOptions {\n        coreLibraryDesugaringEnabled true')
+
+          if 'desugar_jdk_libs' not in content:
+              content += '\n\ndependencies {\n    coreLibraryDesugaring '\''com.android.tools:desugar_jdk_libs:2.1.4'\''\n}\n'
+
+          with open(gradle_path, 'w') as f:
+              f.write(content)
+          print('Successfully patched build.gradle for desugaring.')
+          "
 
       - name: Build release APK
         working-directory: app
